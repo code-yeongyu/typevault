@@ -12,6 +12,7 @@ import { createIdentity } from '../../core/identity'
 import { founderOf, initGlobalVault } from '../../core/init'
 import { globalLayout } from '../../core/layout'
 import { parseEntryName } from '../../core/naming'
+import { generatePasskeyKey } from '../../core/passkey.harness'
 import type { EntryPayload } from '../../core/payload'
 import { Vault } from '../../core/vault'
 
@@ -93,4 +94,55 @@ it.each([
       variable,
     ]),
   ).toMatchObject({ code: 0, stdout: 'false\n' })
+})
+
+it("leaves a passkey out of the child's automatic variables, and hands it over when a reference names it", async () => {
+  // given an entry holding a passkey beside a text field, read through a sealed grant
+  const env = { HOME: root, XDG_CONFIG_HOME: root, TYPEVAULT_DIR: join(root, 'vault') }
+  const { identity } = await createIdentity('owner', 'machine')
+  const { owner } = await initGlobalVault(founderOf(identity), env)
+  const vault = await Vault.open(globalLayout(env), [owner], env)
+  await new Admin(vault).addTier('member')
+  const privateKey = await generatePasskeyKey()
+  const passkey = { rp_id: 'example.com', credential_id: 'Y3JlZA', private_key: privateKey, discoverable: false }
+  await vault.put(
+    {
+      name: parseEntryName('site'),
+      tier: 'member',
+      fields: { passkey: { type: 'passkey', value: passkey }, username: { type: 'text', value: 'bob' } },
+    },
+    signerOf(owner),
+  )
+  const grant = await issueSealedGrant(vault, { tiers: ['member'], only: [], ttlMs: 60_000, label: 'test' })
+  // The child reports fixed markers, never a value: the username matches, the passkey variable is set, its key matches.
+  const run = async (extra: Record<string, string>) => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        CLI,
+        'run',
+        '--only',
+        'site',
+        '--',
+        process.execPath,
+        '-e',
+        "const e = process.env; const has = Object.hasOwn(e, 'SITE_PASSKEY'); console.log([e.SITE_USERNAME === 'bob', has, has && JSON.parse(e.SITE_PASSKEY).private_key === e.EXPECTED_KEY].join(' '))",
+      ],
+      {
+        cwd: root,
+        env: { ...env, TYPEVAULT_GRANT: grant, EXPECTED_KEY: privateKey, ...extra },
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+        timeout: 10_000,
+      },
+    )
+    const [code, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()])
+    return { code, stdout }
+  }
+
+  // then automatic loading delivers the text field but not the passkey
+  expect(await run({})).toEqual({ code: 0, stdout: 'true false false\n' })
+  // and a reference under the old variable name still hands the program the credential
+  expect(await run({ SITE_PASSKEY: 'typevault://site#passkey' })).toEqual({ code: 0, stdout: 'true true true\n' })
 })

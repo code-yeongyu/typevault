@@ -6,7 +6,7 @@ import { withLock } from '../core/lock'
 import { reach } from '../core/state'
 import type { DaemonContext } from './agent-routes'
 import { type Handler, json, parseBody } from './http'
-import { AuditBody, GrantBody, RevokeBody } from './protocol'
+import { AuditBody, GrantBody, PresenceBody, RevokeBody } from './protocol'
 
 /** `*` means the owner's own socket: no ceiling. */
 export type Ceiling = { readonly name: string; readonly tier: string | '*' }
@@ -38,6 +38,13 @@ function checkCeiling(context: DaemonContext, ceiling: string | undefined, tiers
 /** An uncapped socket sees every grant; a capped one only the grants it issued. */
 const ownedBy = (ceiling: Ceiling, tier: string | undefined) => (record: { readonly ceiling: string }) =>
   tier === '*' || record.ceiling === ceiling.name
+
+/** Presence changes go through the owner's uncapped socket only: a capped one is a delegate's. */
+async function ownerSocket(context: DaemonContext, ceiling: Ceiling): Promise<void> {
+  if ((await currentTier(context, ceiling)) !== '*') {
+    throw new TypeVaultError('denied', 'presence is only set on the owner socket')
+  }
+}
 
 export function adminRoutes(context: DaemonContext, ceiling: Ceiling): Readonly<Record<string, Handler>> {
   return {
@@ -110,6 +117,20 @@ export function adminRoutes(context: DaemonContext, ceiling: Ceiling): Readonly<
         throw new TypeVaultError('denied', 'the audit trail is only readable on the owner socket')
       const { label } = await parseBody(request, AuditBody)
       return json(readAudit(context.vault.layout).filter((record) => label === undefined || record['label'] === label))
+    },
+    '/v1/presence/state': async () => json({ on: context.presence.on }),
+    '/v1/presence/challenge': async () => {
+      await ownerSocket(context, ceiling)
+      return json({ nonce: context.presence.challenge() })
+    },
+    '/v1/presence': async (request) => {
+      await ownerSocket(context, ceiling)
+      const { on, proof } = await parseBody(request, PresenceBody)
+      const { vault } = context
+      const member = vault.member === undefined ? undefined : vault.state.members[vault.member]
+      const keys = [vault.state.owner.signPublic, ...(member === undefined ? [] : [member.signPublic])]
+      context.presence.set(on, proof, keys)
+      return json({ on: context.presence.on })
     },
   }
 }

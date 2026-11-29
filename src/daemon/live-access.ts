@@ -14,16 +14,27 @@ const IMPORT_CHUNK_BYTES = 512 * 1024
 export class LiveAccess implements Access {
   readonly #socket: string
   readonly #token: string
+  readonly #asker: (() => Promise<string | undefined>) | undefined
 
-  constructor(socket: string, token: string) {
+  /** `asker` names this client to the owner when a value read needs their presence; asked only for value reads. */
+  constructor(socket: string, token: string, asker?: () => Promise<string | undefined>) {
     this.#socket = socket
     this.#token = token
+    this.#asker = asker
   }
 
   call<T>(path: string, body: unknown, schema: z.ZodType<T>, timeoutMs?: number): Promise<T> {
     return callDaemon(this.#socket, path, body, schema, {
       token: this.#token,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    })
+  }
+
+  async #read<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+    const asker = await this.#asker?.()
+    return callDaemon(this.#socket, path, body, schema, {
+      token: this.#token,
+      ...(asker === undefined ? {} : { asker }),
     })
   }
 
@@ -36,11 +47,11 @@ export class LiveAccess implements Access {
   }
 
   async get(name: EntryName, reason?: string): Promise<EntryValue> {
-    return toEntryValue(await this.call('/v1/get', { name, reason }, EntryValueSchema))
+    return toEntryValue(await this.#read('/v1/get', { name, reason }, EntryValueSchema))
   }
 
   async values(only: readonly string[], reason?: string): Promise<readonly EntryValue[]> {
-    return (await this.call('/v1/values', { only, reason }, z.array(EntryValueSchema))).map(toEntryValue)
+    return (await this.#read('/v1/values', { only, reason }, z.array(EntryValueSchema))).map(toEntryValue)
   }
 
   async set(input: SetInput): Promise<EntrySummary> {
@@ -72,6 +83,6 @@ export class LiveAccess implements Access {
   }
 
   async readValues(): Promise<readonly string[]> {
-    return this.call('/v1/read-values', {}, z.array(z.string()))
+    return this.#read('/v1/read-values', {}, z.array(z.string()))
   }
 }

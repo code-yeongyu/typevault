@@ -5,6 +5,7 @@ import { basename, dirname } from 'node:path'
 import { type ArgsDef, type CommandDef, parseArgs } from 'citty'
 
 import type { Layout } from '../core/layout'
+import { askerOf, oneLine as shown } from '../core/presence'
 import { table } from './output'
 
 /**
@@ -100,11 +101,14 @@ const LAUNCHERS = [
 const PASS_THROUGH = new Set([...SHELLS, ...LAUNCHERS])
 const INTERPRETERS = new Set(['node', 'bun', 'deno', 'python', 'python3', 'ruby'])
 export const UNLOCK = 'unlock your vault'
-const SHOWN_LENGTH = 80
 const REASON = '--reason'
 
 // Never `ps` from PATH: this runs before authentication, and a project can put its own `ps` first on PATH.
 const PS = ['/bin/ps', '/usr/bin/ps'].find((path) => existsSync(path))
+
+/** Who this process says it is when it asks for a read under presence (see `core/presence`). */
+export const presenceAsker = async (env: Readonly<Record<string, string | undefined>>): Promise<string | undefined> =>
+  askerOf(env, await parentProgram().catch(() => undefined))
 
 async function parentProgram(): Promise<string | undefined> {
   if (PS === undefined) return undefined
@@ -231,10 +235,4 @@ function wanted(request: UnlockRequest): string {
   const reason = request.reason === undefined ? '' : shown(request.reason)
   if (reason === '') return request.purpose
   return request.purpose === UNLOCK ? reason : `${request.purpose} to ${reason}`
-}
-
-/** One line of printable text: control, format and line-separator characters could redraw or fake the prompt. */
-function shown(text: string): string {
-  const line = text.replaceAll(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').trim()
-  return line.length > SHOWN_LENGTH ? `${line.slice(0, SHOWN_LENGTH - 1)}…` : line
 }

@@ -97,3 +97,9 @@ export const AdminWaitedSchema = z.discriminatedUnion('state', [
   /** Committed by its marker but not yet written: the vault finishes it when next opened. */
   z.object({ state: z.literal('uncertain'), error: z.object({ code: z.string(), message: z.string() }) }),
 ])
+
+export const PresenceBody = z.object({
+  on: z.boolean(),
+  proof: z.object({ nonce: z.string(), signature: z.string() }).optional(),
+})
+export const PresenceStateSchema = z.object({ on: z.boolean() })

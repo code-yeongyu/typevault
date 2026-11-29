@@ -11,6 +11,7 @@ import { type GrantStore, type ResolvedGrant, SESSION_CEILING } from './grants'
 import { type Handler, json, parseBody } from './http'
 import { OWNER_CHANGE_POLL_MS, type OwnerChanges, readOutcome } from './owner-changes'
 import type { OwnerWindow } from './owner-window'
+import type { Presence } from './presence'
 import {
   AdminBody,
   AdminResultSchema,
@@ -35,6 +36,8 @@ export type DaemonContext = {
   /** One ScopedVault per live grant, so redaction knows every value that grant has read. */
   readonly sessions: Map<string, ScopedVault>
   readonly requests: PromptRequests
+  /** Presence per direct read: whether a value read through the session needs the owner there. */
+  readonly presence: Presence
   /** The tiers an unlocked session's member holds directly: what `run` loads in bulk, as in direct mode. */
   readonly sessionTiers?: readonly string[]
   /** An unlocked session's: starts the same session in another worktree of this vault's repository, until `exp`. */
@@ -140,11 +143,15 @@ export function agentRoutes(context: DaemonContext): Readonly<Record<string, Han
     '/v1/unreadable': async (request) => json({ count: await session(context, request).access.unreadableEntries() }),
     '/v1/get': async (request) => {
       const { name, reason } = await parseBody(request, NameBody)
-      return json(await session(context, request).access.get(name, reason))
+      const { grant, access } = session(context, request)
+      await context.presence.confirm(grant, request, name)
+      return json(await access.get(name, reason))
     },
     '/v1/values': async (request) => {
       const { only, reason } = await parseBody(request, ValuesBody)
-      return json(await session(context, request).access.values(only, reason))
+      const { grant, access } = session(context, request)
+      await context.presence.confirm(grant, request, only.length === 0 ? 'every entry it reaches' : only.join(', '))
+      return json(await access.values(only, reason))
     },
     '/v1/set': async (request) => json(await session(context, request).access.set(await parseBody(request, SetBody))),
     '/v1/import/stage': async (request) => {
@@ -195,7 +202,11 @@ export function agentRoutes(context: DaemonContext): Readonly<Record<string, Han
       await session(context, request).access.move(from, to)
       return json({ ok: true })
     },
-    '/v1/read-values': async (request) => json(await session(context, request).access.readValues()),
+    '/v1/read-values': async (request) => {
+      const { grant, access } = session(context, request)
+      await context.presence.confirm(grant, request, 'the values it read before')
+      return json(await access.readValues())
+    },
     '/v1/derive': async (request) => {
       const { grant } = session(context, request)
       const body = await parseBody(request, DeriveBody)

@@ -32,7 +32,7 @@ import { ensureDaemon, LOCKED_MESSAGE, startSession, stopDaemon } from '../daemo
 import { note } from './output'
 import { ownerChange } from './owner-change'
 import { type Passwords, passwords, passwordsFromStdin } from './password'
-import { promptHeader, touchIdReason, UNLOCK, unlockRequest } from './requester'
+import { presenceAsker, promptHeader, touchIdReason, UNLOCK, unlockRequest } from './requester'
 
 export type Env = Readonly<Record<string, string | undefined>>
 
@@ -283,7 +283,8 @@ async function sessionAccess(
   }
   // A session daemon from another release fails here instead of misreading this CLI's requests.
   await ensureDaemon(layout, env)
-  const access = new LiveAccess(layout.agentSocket, readFileSync(layout.sessionFile, 'utf8').trim())
+  const token = readFileSync(layout.sessionFile, 'utf8').trim()
+  const access = new LiveAccess(layout.agentSocket, token, () => presenceAsker(env))
   return unlockedWith === undefined ? { access } : { access, unlockedWith }
 }
 

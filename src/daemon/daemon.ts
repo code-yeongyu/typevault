@@ -9,6 +9,7 @@ import { atomicWrite, ensureDir } from '../core/fsx'
 import { claimDaemon, type DaemonClaim, refuseForeignDaemon } from '../core/holder'
 import { type Layout, localLayout } from '../core/layout'
 import { holdLock, isLockHeld } from '../core/lock'
+import { type PresenceCheck, platformPresence } from '../core/presence'
 import { loadState, readOwner } from '../core/state'
 import { readSnapshot, Vault } from '../core/vault'
 import { worktreeVaults } from '../core/worktrees'
@@ -19,6 +20,7 @@ import { GrantStore, SESSION_CEILING } from './grants'
 import { errorResponse, json, router } from './http'
 import { OwnerChanges } from './owner-changes'
 import { OwnerWindow } from './owner-window'
+import { Presence, presenceFile } from './presence'
 import { AdminResultSchema } from './protocol'
 import { type PromptOptions, PromptRequests } from './requests'
 import { LOCKED_MESSAGE, startSession, stopDaemon } from './spawn'
@@ -33,6 +35,8 @@ export type DaemonOptions = {
   /** Member keys (or, in tests, the owner key). The daemon is the only process that holds them unlocked. */
   readonly keys: readonly SecretKey[]
   readonly prompt?: PromptOptions
+  /** How a read under presence asks the owner; the platform's (Touch ID on macOS, refused elsewhere) by default. */
+  readonly presence?: PresenceCheck
   /**
    * An unlocked human session: a grant over everything the keys reach is written to `run/session.token` for
    * this user's CLI, and both end with the daemon. `sourceLock` makes it a session shared from another worktree's:
@@ -145,6 +149,7 @@ async function serve(options: DaemonOptions, claim: DaemonClaim, releaseLock: ()
     grants,
     sessions: new Map(),
     requests: new PromptRequests(vault, options.prompt ?? {}),
+    presence: new Presence(presenceFile(layout), options.presence ?? platformPresence(options.env)),
     ...(options.session === undefined
       ? {}
       : {

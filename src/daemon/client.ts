@@ -18,7 +18,12 @@ const CODES: readonly ErrorCode[] = [
 ]
 export const toCode = (code: string): ErrorCode => CODES.find((known) => known === code) ?? 'unavailable'
 
-export type CallOptions = { readonly token?: string; readonly timeoutMs?: number }
+export type CallOptions = {
+  readonly token?: string
+  readonly timeoutMs?: number
+  /** Who this client says it is, shown when the read needs the owner's presence (`daemon/presence`). */
+  readonly asker?: string
+}
 
 /** One JSON request to the daemon over its unix socket. Daemon errors come back as TypeVaultError. */
 export async function callDaemon<T>(
@@ -37,6 +42,7 @@ export async function callDaemon<T>(
       headers: {
         'content-type': 'application/json',
         ...(options.token === undefined ? {} : { authorization: `Bearer ${options.token}` }),
+        ...(options.asker === undefined ? {} : { 'x-typevault-asker': encodeURIComponent(options.asker) }),
       },
       signal: AbortSignal.timeout(options.timeoutMs ?? 30_000),
     })

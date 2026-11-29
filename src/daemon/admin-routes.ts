@@ -108,8 +108,14 @@ export function adminRoutes(context: DaemonContext, ceiling: Ceiling): Readonly<
       // The trail names entries of every tier, so only the uncapped socket may read it.
       if ((await currentTier(context, ceiling)) !== '*')
         throw new TypeVaultError('denied', 'the audit trail is only readable on the owner socket')
-      const { label } = await parseBody(request, AuditBody)
-      return json(readAudit(context.vault.layout).filter((record) => label === undefined || record['label'] === label))
+      const { label, since } = await parseBody(request, AuditBody)
+      const from = since === undefined ? undefined : Date.parse(since)
+      return json(
+        readAudit(context.vault.layout).filter(
+          (record) =>
+            (label === undefined || record['label'] === label) && (from === undefined || Date.parse(record.at) >= from),
+        ),
+      )
     },
   }
 }

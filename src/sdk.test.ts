@@ -163,3 +163,44 @@ console.log(JSON.stringify(await admin.list()))`,
     expect((await client.get(n('stripe'))).fields).toEqual({ key: { type: 'secret' as const, value: 'sk_live_x' } })
   })
 })
+
+describe('sdk audit by label', () => {
+  it('tells apart reads through grants with different labels, values never included', async () => {
+    // given two agents, each reading through its own labelled grant
+    const admin = createAdmin(at(root))
+    const a = await createClient({ grant: await admin.grant({ tiers: ['trusted'], label: 'agent:a' }), ...at(root) })
+    const b = await createClient({ grant: await admin.grant({ tiers: ['member'], label: 'agent:b' }), ...at(root) })
+    await a.get(n('stripe'), 'charge a card')
+    await b.get(n('openai'), 'summarize')
+    await a.get(n('openai'))
+
+    // when the owner asks for agent:a's reads
+    const reads = await admin.audit({ label: 'agent:a' })
+
+    // then only agent:a's reads come back, as metadata
+    expect(reads.map(({ entries, reason }) => ({ entries, reason }))).toEqual([
+      { entries: ['stripe'], reason: 'charge a card' },
+      { entries: ['openai'], reason: undefined },
+    ])
+    expect(reads.every((read) => Object.keys(read).every((key) => ['at', 'entries', 'reason'].includes(key)))).toBe(
+      true,
+    )
+    expect(JSON.stringify(reads)).not.toMatch(/sk_live_x|sk-test-openai/)
+    expect((await admin.audit({ label: 'agent:b' })).map((read) => read.entries)).toEqual([['openai']])
+  })
+
+  it('answers an empty list for an unknown label', async () => {
+    expect(await createAdmin(at(root)).audit({ label: 'agent:nobody' })).toEqual([])
+  })
+
+  it('keeps reads at or after since', async () => {
+    const admin = createAdmin(at(root))
+    const client = await createClient({
+      grant: await admin.grant({ tiers: ['member'], label: 'agent:c' }),
+      ...at(root),
+    })
+    await client.get(n('openai'), 'once')
+    expect(await admin.audit({ label: 'agent:c', since: '2000-01-01T00:00:00Z' })).toHaveLength(1)
+    expect(await admin.audit({ label: 'agent:c', since: '2999-01-01T00:00:00Z' })).toEqual([])
+  })
+})

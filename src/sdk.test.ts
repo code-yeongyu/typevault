@@ -193,6 +193,37 @@ describe('sdk audit by label', () => {
     expect(await createAdmin(at(root)).audit({ label: 'agent:nobody' })).toEqual([])
   })
 
+  it('refuses a missing label instead of reading every label', async () => {
+    const admin = createAdmin(at(root))
+    const client = await createClient({
+      grant: await admin.grant({ tiers: ['member'], label: 'agent:x' }),
+      ...at(root),
+    })
+    await client.get(n('openai'))
+    const unlabelled = JSON.parse('{}')
+    await expect(admin.audit(unlabelled)).rejects.toMatchObject({ code: 'invalid' })
+    await expect(admin.audit({ label: '' })).rejects.toMatchObject({ code: 'invalid' })
+  })
+
+  it('keeps the history across a revoked grant and a new one with the same label', async () => {
+    // given a read through a grant that is then revoked and issued again under the same label
+    const admin = createAdmin(at(root))
+    const first = await createClient({ grant: await admin.grant({ tiers: ['member'], label: 'agent:r' }), ...at(root) })
+    await first.get(n('openai'), 'before')
+    await admin.revoke({ label: 'agent:r' })
+    const second = await createClient({
+      grant: await admin.grant({ tiers: ['trusted'], label: 'agent:r' }),
+      ...at(root),
+    })
+    await second.get(n('stripe'), 'after')
+
+    // then both reads come back, in order
+    expect((await admin.audit({ label: 'agent:r' })).map(({ entries, reason }) => ({ entries, reason }))).toEqual([
+      { entries: ['openai'], reason: 'before' },
+      { entries: ['stripe'], reason: 'after' },
+    ])
+  })
+
   it('keeps reads at or after since', async () => {
     const admin = createAdmin(at(root))
     const client = await createClient({
@@ -202,5 +233,18 @@ describe('sdk audit by label', () => {
     await client.get(n('openai'), 'once')
     expect(await admin.audit({ label: 'agent:c', since: '2000-01-01T00:00:00Z' })).toHaveLength(1)
     expect(await admin.audit({ label: 'agent:c', since: '2999-01-01T00:00:00Z' })).toEqual([])
+  })
+
+  it('keeps a read at exactly since and drops it for a cutoff a fraction of a millisecond later', async () => {
+    const admin = createAdmin(at(root))
+    const client = await createClient({
+      grant: await admin.grant({ tiers: ['member'], label: 'agent:t' }),
+      ...at(root),
+    })
+    await client.get(n('openai'))
+    const [read] = await admin.audit({ label: 'agent:t' })
+    if (read === undefined) throw new Error('the read was not audited')
+    expect(await admin.audit({ label: 'agent:t', since: read.at })).toHaveLength(1)
+    expect(await admin.audit({ label: 'agent:t', since: read.at.replace('Z', '001Z') })).toEqual([])
   })
 })

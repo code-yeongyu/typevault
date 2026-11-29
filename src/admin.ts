@@ -1,6 +1,7 @@
 import { z } from 'zod'
 
 import { adminCall, type Env } from './cli/context'
+import { TypeVaultError } from './core/errors'
 
 export const IssuedSchema = z.object({ token: z.string() })
 export const GrantInfoSchema = z.object({
@@ -84,13 +85,17 @@ export function createAdmin(options: AdminOptions = {}): AdminClient {
     grant: async (request) => (await adminCall(env, '/v1/grant', request, IssuedSchema)).token,
     list: () => adminCall(env, '/v1/grants', {}, z.array(GrantInfoSchema)),
     revoke: async (target) => (await adminCall(env, '/v1/revoke', target, RevokedSchema)).revoked,
-    audit: async (query) =>
-      (await adminCall(env, '/v1/audit', query, TrailSchema))
+    audit: async (query) => {
+      // The route reads every label when none is given; this call is per label, so a missing one must not widen it.
+      if (typeof query.label !== 'string' || query.label === '')
+        throw new TypeVaultError('invalid', 'audit needs a label')
+      return (await adminCall(env, '/v1/audit', query, TrailSchema))
         .filter((record) => record.action === 'read')
         .map(({ at, entries, reason }) => ({
           at,
           entries: entries ?? [],
           ...(reason === undefined ? {} : { reason }),
-        })),
+        }))
+    },
   }
 }

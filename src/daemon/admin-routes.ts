@@ -34,6 +34,15 @@ function checkCeiling(context: DaemonContext, ceiling: string | undefined, tiers
   }
 }
 
+/**
+ * The first whole millisecond at or after `since`. Record times carry milliseconds, and `Date.parse` drops finer digits,
+ * so a cutoff like `.123001Z` must start at `.124Z` or it would keep a read made at `.123Z`, before the cutoff.
+ */
+function cutoffMs(since: string): number {
+  const finer = /\.\d{3}(\d+)/.exec(since)?.[1]
+  return Date.parse(since) + (finer !== undefined && /[1-9]/.test(finer) ? 1 : 0)
+}
+
 /** Routes on an admin socket: issuing and revoking grants, bounded by that socket's ceiling. */
 /** An uncapped socket sees every grant; a capped one only the grants it issued. */
 const ownedBy = (ceiling: Ceiling, tier: string | undefined) => (record: { readonly ceiling: string }) =>
@@ -109,7 +118,7 @@ export function adminRoutes(context: DaemonContext, ceiling: Ceiling): Readonly<
       if ((await currentTier(context, ceiling)) !== '*')
         throw new TypeVaultError('denied', 'the audit trail is only readable on the owner socket')
       const { label, since } = await parseBody(request, AuditBody)
-      const from = since === undefined ? undefined : Date.parse(since)
+      const from = since === undefined ? undefined : cutoffMs(since)
       return json(
         readAudit(context.vault.layout).filter(
           (record) =>

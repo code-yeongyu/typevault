@@ -67,9 +67,21 @@ is never written to logs or shown to the model.
 global vault's directory, and without it the vault is chosen like the CLI's. Without a grant it
 refuses unless you pass `direct: true`, which reads through the unlocked session, or loads a machine member's key
 into your process; keep that to issuers.
-`createAdmin` takes `dir`, `ceiling` and `env`, and offers `grant`, `list` and `revoke`. Both take `global: true` to use
+`createAdmin` takes `dir`, `ceiling` and `env`, and offers `grant`, `list`, `revoke` and `audit`. Both take `global: true` to use
 the global vault, like `-g`, and `stateDir` and `runDir` (see
 [Private state in a directory you choose](vaults-and-members.md#private-state-in-a-directory-you-choose)).
+
+`audit` returns the reads made through every grant ever issued with one exact label, revoked and re-issued ones
+included, oldest first. Each item has the time, the entry names and the reason the reader gave; never a value:
+
+```ts
+const reads = await createAdmin({ global: true }).audit({ label: 'agent:a', since: '2026-11-01T00:00:00Z' })
+// [{ at: '2026-11-29T01:00:00.123Z', entries: ['openai'], reason: 'summarize' }]
+```
+
+`label` is required; an unknown one gives `[]`. `since` is optional, an ISO 8601 time with a timezone offset, and keeps
+reads at or after it. Only the owner's uncapped admin socket may read the trail; a capped one answers `denied`. The
+reason is whatever the reader passed, so it may hold text the reader chose to put there.
 
 `typevault/owner` provisions a vault without touching this user's config (Bun only):
 

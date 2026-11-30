@@ -52,8 +52,7 @@ export const run = defineCommand({
     if (inGlobal.length > 0) note(`the global vault has ${inGlobal.join(', ')}: rerun with -g`)
     const policy = { ownTiers: await access.ownTiers(), explicit: explicitNames(only) }
     const env = envFor(values, new Date(), policy)
-    // The child gets its secrets, never the key or grant that opens the vault.
-    const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('TYPEVAULT_')))
+    const inherited = inheritedEnv()
     const refs = await resolveEnvRefs(inherited, (name) => getEntry(access, name, args.reason), new Date())
     const referenced = new Set(refs.values.map((value) => value.name))
     const skipped = values
@@ -68,56 +67,69 @@ export const run = defineCommand({
       ...Object.values(env),
       ...Object.values(refs.env),
     ])
-    const child = (() => {
-      try {
-        return Bun.spawn(command, {
-          env: { ...inherited, ...env, ...refs.env },
-          // Own the group so descendants receive forwarded signals, and terminal Ctrl-C reaches them only once.
-          detached: process.platform !== 'win32',
-          stdin: 'inherit',
-          stdout: 'pipe',
-          stderr: 'pipe',
-        })
-      } catch (error) {
-        if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'EACCES')) {
-          note(error.message)
-          return error.code === 'ENOENT' ? 127 : 126
-        }
-        throw error
-      }
-    })()
-    if (typeof child === 'number') {
-      process.exitCode = child
-      return
-    }
-    const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const
-    const forward = (signal: NodeJS.Signals): void => {
-      if (process.platform === 'win32') {
-        child.kill(signal)
-        return
-      }
-      try {
-        process.kill(-child.pid, signal)
-      } catch (error) {
-        // The group may have exited before its exit notification was handled.
-        if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error
-      }
-    }
-    // A closed reader must not leave the child or its descendants blocked on their output pipes.
-    const onClosed = () => forward('SIGKILL')
-    for (const signal of signals) process.on(signal, forward)
-    try {
-      const [code] = await Promise.all([
-        child.exited,
-        pump(child.stdout, redactor, process.stdout, onClosed),
-        pump(child.stderr, redactor, process.stderr, onClosed),
-      ])
-      process.exitCode = code
-    } finally {
-      for (const signal of signals) process.off(signal, forward)
-    }
+    await runChild(command, { ...inherited, ...env, ...refs.env }, redactor)
   },
 })
+
+/** The child gets its secrets, never the key or grant that opens the vault. */
+const inheritedEnv = (): Record<string, string | undefined> =>
+  Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('TYPEVAULT_')))
+
+/** Runs `command` with `env`, its output redacted and signals forwarded; exits with the child's code. */
+async function runChild(
+  command: string[],
+  env: Readonly<Record<string, string | undefined>>,
+  redactor: Redactor,
+): Promise<void> {
+  const child = (() => {
+    try {
+      return Bun.spawn(command, {
+        env,
+        // Own the group so descendants receive forwarded signals, and terminal Ctrl-C reaches them only once.
+        detached: process.platform !== 'win32',
+        stdin: 'inherit',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      })
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'EACCES')) {
+        note(error.message)
+        return error.code === 'ENOENT' ? 127 : 126
+      }
+      throw error
+    }
+  })()
+  if (typeof child === 'number') {
+    process.exitCode = child
+    return
+  }
+  const signals = ['SIGTERM', 'SIGINT', 'SIGHUP'] as const
+  const forward = (signal: NodeJS.Signals): void => {
+    if (process.platform === 'win32') {
+      child.kill(signal)
+      return
+    }
+    try {
+      process.kill(-child.pid, signal)
+    } catch (error) {
+      // The group may have exited before its exit notification was handled.
+      if (!(error instanceof Error && 'code' in error && error.code === 'ESRCH')) throw error
+    }
+  }
+  // A closed reader must not leave the child or its descendants blocked on their output pipes.
+  const onClosed = () => forward('SIGKILL')
+  for (const signal of signals) process.on(signal, forward)
+  try {
+    const [code] = await Promise.all([
+      child.exited,
+      pump(child.stdout, redactor, process.stdout, onClosed),
+      pump(child.stderr, redactor, process.stderr, onClosed),
+    ])
+    process.exitCode = code
+  } finally {
+    for (const signal of signals) process.off(signal, forward)
+  }
+}
 
 async function redactorFor(): Promise<Redactor> {
   const resolved = await resolveAccess(process.env)

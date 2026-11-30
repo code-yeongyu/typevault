@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join, parse } from 'node:path'
 
 import { TypeVaultError } from '../../core/errors'
-import { waitForRequest } from './run'
+import { takeEphemeral, waitForRequest } from './run'
 
 const SHORT_TMP = process.platform === 'win32' ? join(parse(tmpdir()).root, 'tmp') : '/tmp'
 mkdirSync(SHORT_TMP, { recursive: true })
@@ -211,4 +211,50 @@ it('stops polling with an expired error at the request deadline', async () => {
   await expect(
     waitForRequest(access, { id: 'request-id', expiresAt: 50 }, { pollMs: 30, now: () => now }),
   ).rejects.toMatchObject({ code: 'expired' })
+})
+
+describe('takeEphemeral', () => {
+  const value = {
+    id: 'r',
+    name: 'resend',
+    tier: 'member',
+    rev: 0,
+    tags: [],
+    created: '',
+    rotated: '',
+    needsRotation: false,
+    fields: { key: { type: 'secret' as const, value: 're_test_take' } },
+  }
+  const answering = (...answers: (Error | undefined)[]) => {
+    let calls = 0
+    return {
+      get calls() {
+        return calls
+      },
+      async call<T>(_path: string, _body: unknown, schema: { parse(value: unknown): T }): Promise<T> {
+        const answer = answers[calls]
+        calls += 1
+        if (answer !== undefined) throw answer
+        return schema.parse(value)
+      },
+    }
+  }
+
+  it('takes again while the daemon says it still holds the value', async () => {
+    const access = answering(new TypeVaultError('conflict', 'kept'), new TypeVaultError('conflict', 'kept'))
+    expect((await takeEphemeral(access, 'r', { delayMs: 0 })).fields).toEqual(value.fields)
+    expect(access.calls).toBe(3)
+  })
+
+  it('never retries a transport failure, which leaves unknown whether the value was handed out', async () => {
+    const access = answering(timeout())
+    await expect(takeEphemeral(access, 'r', { delayMs: 0 })).rejects.toMatchObject({ code: 'unavailable' })
+    expect(access.calls).toBe(1)
+  })
+
+  it('gives up after a bounded number of retries', async () => {
+    const access = answering(...Array.from({ length: 10 }, () => new TypeVaultError('conflict', 'kept')))
+    await expect(takeEphemeral(access, 'r', { retries: 2, delayMs: 0 })).rejects.toMatchObject({ code: 'conflict' })
+    expect(access.calls).toBe(3)
+  })
 })

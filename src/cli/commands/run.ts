@@ -4,8 +4,21 @@ import { defineCommand } from 'citty'
 import { z } from 'zod'
 
 import { envEligible, envFor, explicitNames, resolveEnvRefs, secretValues } from '../../access/env'
+import { EntryValueSchema, toEntryValue } from '../../access/schemas'
+import type { EntryValue } from '../../access/types'
 import { TypeVaultError } from '../../core/errors'
-import { ENTRY_NAME_SYNTAX, matchesOnly } from '../../core/naming'
+import {
+  defaultFieldOf,
+  deriveEnvName,
+  ENTRY_NAME_SYNTAX,
+  type EntryName,
+  isReservedEnvName,
+  isUsableEnvName,
+  matchesOnly,
+  parseEntryName,
+  parsePreset,
+  presetShape,
+} from '../../core/naming'
 import { importFrom, ONEPASSWORD_VIAS, type ImportSource, type OnePasswordVia, read1Password } from '../../import'
 import { createRedactor, type Redactor, scrubFile } from '../../redact'
 import { getEntry, inGlobalVault, resolveAccess } from '../context'
@@ -182,7 +195,7 @@ export const scrub = defineCommand({
 })
 
 const RequestResponse = z.object({ id: z.string(), url: z.string(), code: z.string(), expiresAt: z.number() })
-const RequestDone = z.object({ stored: z.string() })
+const RequestDone = z.union([z.object({ stored: z.string() }), z.object({ ready: z.string() })])
 const REQUEST_POLL_MS = 30_000
 
 type RequestWaitAccess = {
@@ -219,6 +232,30 @@ export async function waitForRequest(
   }
 }
 
+const TAKE_RETRIES = 5
+const TAKE_RETRY_MS = 1_000
+
+/**
+ * Takes an ephemeral request's value. Only the daemon's `conflict` answer is retried: it means the value is still held
+ * there (another take was under way, or its delivery could not be recorded). A transport failure leaves unknown
+ * whether the value was handed out, so it is never retried as if it were kept.
+ */
+export async function takeEphemeral(
+  access: RequestWaitAccess,
+  id: string,
+  options: { readonly retries?: number; readonly delayMs?: number } = {},
+): Promise<EntryValue> {
+  const retries = options.retries ?? TAKE_RETRIES
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return toEntryValue(await access.call('/v1/request/take', { id }, EntryValueSchema))
+    } catch (error) {
+      if (!(error instanceof TypeVaultError && error.code === 'conflict') || attempt >= retries) throw error
+      await Bun.sleep(options.delayMs ?? TAKE_RETRY_MS)
+    }
+  }
+}
+
 export const request = defineCommand({
   meta: { name: 'request', description: 'Ask a human for a secret through a one-time web page (live grants)' },
   args: {
@@ -226,8 +263,26 @@ export const request = defineCommand({
     preset: { type: 'string', description: 'Optional field preset' },
     tier: { type: 'string', description: "Tier (defaults to your grant's tier)" },
     reason: { type: 'string', required: true, description: 'Shown to the human' },
+    ephemeral: {
+      type: 'boolean',
+      description: 'Never store it: hand it once to the command after -- (in its env, output redacted)',
+    },
+    env: { type: 'string', description: "With --ephemeral: the default field's variable (default: from the name)" },
   },
-  async run({ args }) {
+  async run({ args, rawArgs }) {
+    const dash = rawArgs.indexOf('--')
+    const command = dash === -1 ? [] : rawArgs.slice(dash + 1)
+    const ephemeral = args.ephemeral === true
+    if (!ephemeral && (command.length > 0 || args.env !== undefined))
+      throw new TypeVaultError('invalid', '-- <command> and --env go with --ephemeral')
+    if (ephemeral && command.length === 0) {
+      throw new TypeVaultError(
+        'invalid',
+        'usage: typevault request <name> --ephemeral --reason <why> [--env NAME] -- <command> [args...]',
+      )
+    }
+    // Checked before the human types anything: a value that can't be delivered as asked would be wasted.
+    if (ephemeral) checkVariables(parseEntryName(args.name), args.preset, args.env)
     const resolved = await resolveAccess(process.env)
     if (resolved.kind !== 'live')
       throw new TypeVaultError('unavailable', 'request needs a live grant (the daemon hosts the page)')
@@ -237,12 +292,54 @@ export const request = defineCommand({
       reason: args.reason,
       ...(args.tier === undefined ? {} : { tier: args.tier }),
     }
-    const opened = await resolved.access.call('/v1/request', body, RequestResponse)
+    const opened = await resolved.access
+      .call(ephemeral ? '/v1/request/ephemeral' : '/v1/request', body, RequestResponse)
+      .catch((error: unknown) => {
+        if (ephemeral && error instanceof TypeVaultError && error.message === 'no such route') {
+          throw new TypeVaultError(
+            'unavailable',
+            'the running daemon predates --ephemeral: restart it (typevault lock, then unlock)',
+          )
+        }
+        throw error
+      })
     print(`Send this link to the human: ${opened.url}\nMatch code: ${opened.code} (post it in the chat too)`)
     const done = await waitForRequest(resolved.access, opened)
-    print(`stored as ${done.stored}`)
+    if ('stored' in done) return print(`stored as ${done.stored}`)
+    const taken = await takeEphemeral(resolved.access, opened.id)
+    const value = args.env === undefined ? taken : { ...taken, env: args.env }
+    // The agent picked this variable itself, so the entry's own tier counts as the runner's.
+    const env = envFor([value], new Date(), { ownTiers: [value.tier], explicit: [value.name] })
+    const names = Object.keys(env)
+    if (names.length === 0) {
+      throw new TypeVaultError('invalid', 'the submitted value set no variable, so the command was not run')
+    }
+    note(`set ${names.join(', ')}`)
+    await runChild(
+      command,
+      { ...inheritedEnv(), ...env },
+      createRedactor([...secretValues([value]), ...Object.values(env)]),
+    )
   },
 })
+
+/** Refuses an ephemeral request whose fields would land in no variable `run` sets, naming `--env` where it helps. */
+function checkVariables(name: EntryName, preset: string | undefined, env: string | undefined): void {
+  const { fields } = presetShape(preset === undefined ? undefined : parsePreset(preset))
+  const fallback = defaultFieldOf(fields)
+  if (env !== undefined) {
+    if (!isUsableEnvName(env)) throw new TypeVaultError('invalid', `${env} is not a usable env name`)
+    if (fallback === undefined)
+      throw new TypeVaultError('invalid', '--env names the default field, but this preset has several fields')
+  }
+  for (const field of Object.keys(fields)) {
+    const variable = env !== undefined && field === fallback ? env : deriveEnvName(name, field)
+    if (variable !== undefined && !isReservedEnvName(variable)) continue
+    const target = field === '$default' ? name : `${name}#${field}`
+    const hint = field === fallback ? ': pick a variable with --env' : ''
+    throw new TypeVaultError('invalid', `${target} would set ${variable ?? 'no variable'}, which run never sets${hint}`)
+  }
+}
 
 const SOURCES = ['dotenv', 'typeclaw', '1password', 'bitwarden', 'lastpass', 'keepass', 'csv'] as const
 const isSource = (value: string): value is ImportSource => SOURCES.some((source) => source === value)

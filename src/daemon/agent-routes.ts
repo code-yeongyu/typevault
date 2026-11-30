@@ -85,6 +85,15 @@ function ownSession(context: DaemonContext, request: Request, refusal: string): 
 
 const OWNER_ONLY = 'owner changes go through an unlocked session only'
 
+async function openRequest(context: DaemonContext, request: Request, ephemeral: boolean): Promise<Response> {
+  const { grant, access } = session(context, request)
+  const isLive = () => context.grants.isLive(grant.record.id)
+  const input = await parseBody(request, RequestBody)
+  return json(
+    await context.requests.open({ chain: grant.chain, grant: grant.record, access, isLive }, { ...input, ephemeral }),
+  )
+}
+
 /**
  * A session reaches every tier its key does, as when it opened: a tier an owner change added or included among them. Its
  * cached scope is updated in place, keeping the values it handed out for redaction, and only once the grant is saved,
@@ -223,16 +232,9 @@ export function agentRoutes(context: DaemonContext): Readonly<Record<string, Han
       )
       return json({ token: issued.token, id: record.id, exp: record.exp })
     },
-    '/v1/request': async (request) => {
-      const { grant, access } = session(context, request)
-      const isLive = () => context.grants.isLive(grant.record.id)
-      return json(
-        await context.requests.open(
-          { chain: grant.chain, grant: grant.record, access, isLive },
-          await parseBody(request, RequestBody),
-        ),
-      )
-    },
+    '/v1/request': (request) => openRequest(context, request, false),
+    // Its own route, not a flag on /v1/request: a daemon that predates it answers 404 instead of quietly storing it.
+    '/v1/request/ephemeral': (request) => openRequest(context, request, true),
     '/v1/admin/challenge': async (request) => {
       ownSession(context, request, OWNER_ONLY)
       const window = context.ownerWindow
@@ -285,7 +287,13 @@ export function agentRoutes(context: DaemonContext): Readonly<Record<string, Han
     '/v1/request/wait': async (request) => {
       const { grant } = session(context, request)
       const { id } = await parseBody(request, WaitBody)
-      return json({ stored: await context.requests.wait(grant.record.id, id) })
+      return json(await context.requests.wait(grant.record.id, id))
+    },
+    '/v1/request/take': async (request) => {
+      const { id } = await parseBody(request, WaitBody)
+      // Resolved after the body is read, as for /v1/get: a grant revoked or expired meanwhile takes nothing. Never added
+      // to the grant's read history: `/v1/read-values` would hand the value out again.
+      return json(await context.requests.take(session(context, request).grant.record, id))
     },
   }
 }

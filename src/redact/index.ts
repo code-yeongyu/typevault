@@ -8,10 +8,13 @@ export type Redactor = {
   readonly stream: () => TransformStream<Uint8Array, Uint8Array>
 }
 
+/** Values shorter than this (in characters) are left alone: masking them would garble ordinary output. */
+export const MIN_REDACTED_LENGTH = 4
+
 export function createRedactor(values: readonly string[], options?: { readonly replacement?: string }): Redactor {
   const variants = new Set<string>()
   for (const value of values) {
-    if (Array.from(value).length < 4) continue
+    if (Array.from(value).length < MIN_REDACTED_LENGTH) continue
     const bytes = utf8(value)
     const standard = toBase64(bytes)
     const url = toBase64Url(bytes)

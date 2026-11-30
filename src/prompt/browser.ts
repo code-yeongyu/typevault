@@ -2,13 +2,14 @@ import { Encrypter } from 'age-encryption'
 import { z } from 'zod'
 
 import { TypeVaultError } from '../core/errors'
-import { PRESETS, parseEntryName, parsePreset, type Field, type FieldType } from '../core/naming'
+import { parseEntryName, parsePreset, presetShape, type Field, type FieldType } from '../core/naming'
 import { FieldSchema } from '../core/payload'
 import type { EntryPayload } from '../core/payload'
 
 const ViewSchema = z.object({
   name: z.string(),
   preset: z.string().optional(),
+  minSecretLength: z.number().int().positive().optional(),
   recipients: z.array(z.string()).min(1),
 })
 
@@ -29,10 +30,7 @@ const success = requiredElement('#success', HTMLElement)
 function initialize(): void {
   const data = requiredElement('#tv-data', HTMLScriptElement)
   const view = ViewSchema.parse(JSON.parse(data.textContent ?? ''))
-  const preset =
-    view.preset === undefined
-      ? { fields: { $default: 'secret' } as const, input: '$default' }
-      : PRESETS[parsePreset(view.preset)]
+  const preset = presetShape(view.preset === undefined ? undefined : parsePreset(view.preset))
   const name = parseEntryName(view.name)
   const inputs: (HTMLInputElement | HTMLTextAreaElement)[] = []
   const types: Readonly<Record<string, FieldType>> = preset.fields
@@ -61,6 +59,7 @@ function initialize(): void {
     input.autocomplete = 'off'
     input.spellcheck = false
     input.required = field === preset.input
+    if (type === 'secret' && view.minSecretLength !== undefined) input.minLength = view.minSecretLength
     if (!input.required) {
       const optional = document.createElement('span')
       optional.className = 'optional'

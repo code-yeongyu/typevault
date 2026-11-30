@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, setSystemTime } from 'bun:test'
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, spyOn } from 'bun:test'
 import {
   existsSync,
   mkdtempSync,
@@ -454,9 +454,9 @@ describe('secret prompt', () => {
           })
         ).status,
       ).toBe(204)
-      expect(await abandoned).toBe(n('resend'))
+      expect(await abandoned).toEqual({ stored: n('resend') })
 
-      expect(await requests.wait(record.id, opened.id)).toBe(n('resend'))
+      expect(await requests.wait(record.id, opened.id)).toEqual({ stored: n('resend') })
       expect(
         (
           await fetch(opened.url, {
@@ -469,6 +469,173 @@ describe('secret prompt', () => {
     } finally {
       await requests.stop()
     }
+  })
+})
+
+describe('ephemeral secret prompt', () => {
+  const Opened = z.object({ id: z.string(), url: z.string(), code: z.string() })
+  const Taken = z.object({ name: z.string(), fields: z.json() })
+  const actions = () => readAudit(layout).map((record) => record['action'])
+
+  const submit = async (url: string, value: string | Record<string, unknown>): Promise<Response> => {
+    const vault = await Vault.open(layout, [owner], {})
+    const recipients = [vault.state.tiers['member']?.recipient ?? '', vault.state.owner.recipient]
+    const now = new Date().toISOString()
+    const fields = typeof value === 'string' ? { $default: { type: 'secret', value } } : value
+    const payload = { v: 1, name: 'resend', fields, tags: [], created: now, rotated: now }
+    const body = new Uint8Array(await seal(recipients, utf8(JSON.stringify(payload))))
+    return fetch(url, { method: 'POST', body, headers: { 'content-type': 'application/octet-stream' } })
+  }
+
+  it('hands the value to its grant once and never stores it', async () => {
+    // given an ephemeral request a grant opened, which the human submits
+    const access = new LiveAccess(layout.agentSocket, (await grant('default', { tiers: ['member'] })).token)
+    const opened = await access.call(
+      '/v1/request/ephemeral',
+      { name: 'resend', preset: 'api_key', reason: 'send mail' },
+      Opened,
+    )
+    expect(await (await fetch(opened.url)).text()).toContain('Used once, never saved')
+    const posting = submit(opened.url, 're_ephemeral_1')
+
+    // when the grant waits for it and takes it
+    const done = await access.call('/v1/request/wait', { id: opened.id }, z.json())
+    const taken = await access.call('/v1/request/take', { id: opened.id }, Taken)
+
+    // then it got the value once, the vault holds nothing new, nothing reads it back, and the trail records the delivery
+    expect((await posting).status).toBe(204)
+    expect(done).toEqual({ ready: 'resend' })
+    expect(taken).toEqual({ name: 'resend', fields: { $default: { type: 'secret', value: 're_ephemeral_1' } } })
+    await expect(access.call('/v1/request/take', { id: opened.id }, Taken)).rejects.toMatchObject({ code: 'not_found' })
+    expect(await (await Vault.open(layout, [owner], {})).find(n('resend'))).toBeUndefined()
+    expect(await access.readValues()).not.toContain('re_ephemeral_1')
+    expect(actions()).toEqual(expect.arrayContaining(['request.open', 'request.delivered']))
+    expect(actions()).not.toContain('request.stored')
+  })
+
+  it('keeps the value from every grant but the one that asked', async () => {
+    // given an ephemeral request one grant opened and the human submitted
+    const asker = new LiveAccess(layout.agentSocket, (await grant('default', { tiers: ['member'] })).token)
+    const other = new LiveAccess(layout.agentSocket, (await grant('default', { tiers: ['member'] })).token)
+    const opened = await asker.call('/v1/request/ephemeral', { name: 'resend', reason: 'send mail' }, Opened)
+    const posting = submit(opened.url, 're_ephemeral_2')
+    await asker.call('/v1/request/wait', { id: opened.id }, z.json())
+    await posting
+
+    // when another grant tries to take it, then it finds nothing, and the asker still gets it
+    await expect(other.call('/v1/request/take', { id: opened.id }, Taken)).rejects.toMatchObject({ code: 'not_found' })
+    expect((await asker.call('/v1/request/take', { id: opened.id }, Taken)).fields).toEqual({
+      $default: { type: 'secret', value: 're_ephemeral_2' },
+    })
+  })
+
+  it('keeps the value for a retry when its delivery cannot be audited', async () => {
+    // given a submitted ephemeral request, and an audit log that can't be appended to
+    const access = new LiveAccess(layout.agentSocket, (await grant('default', { tiers: ['member'] })).token)
+    const opened = await access.call('/v1/request/ephemeral', { name: 'resend', reason: 'send mail' }, Opened)
+    const posting = submit(opened.url, 're_ephemeral_3')
+    await access.call('/v1/request/wait', { id: opened.id }, z.json())
+    await posting
+    rmSync(layout.auditLog)
+    mkdirSync(layout.auditLog)
+
+    // when taking it fails, and the log is writable again
+    await expect(access.call('/v1/request/take', { id: opened.id }, Taken)).rejects.toMatchObject({ code: 'conflict' })
+    rmSync(layout.auditLog, { recursive: true })
+
+    // then the next take still gets it, recorded
+    expect((await access.call('/v1/request/take', { id: opened.id }, Taken)).fields).toEqual({
+      $default: { type: 'secret', value: 're_ephemeral_3' },
+    })
+    expect(readAudit(layout).at(-1)).toMatchObject({ action: 'request.delivered', entries: ['resend'] })
+  })
+
+  it('keeps nothing from a submission still being decrypted when the requests stop', async () => {
+    // given an ephemeral request whose submission is held at the key unlock
+    const vault = await Vault.open(layout, [owner], {})
+    const { record } = new GrantStore(layout.grantsFile).issue({
+      tiers: ['member'],
+      only: [],
+      ttlMs: 60_000,
+      label: 'session:stopping',
+      ceiling: 'default',
+    })
+    const chain = [{ tiers: record.tiers, only: record.only }]
+    const access = new ScopedVault(vault, chain, {
+      mode: 'live',
+      grant: record.id,
+      label: record.label,
+      ownTiers: record.tiers,
+      defaultTier: 'member',
+    })
+    const requests = new PromptRequests(vault, {})
+    const opened = await requests.open(
+      { chain, grant: record, access, isLive: () => true },
+      { name: n('resend'), reason: 'send mail', ephemeral: true },
+    )
+    const unlocking = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const unlock = vault.keyring.unlock.bind(vault.keyring)
+    const spy = spyOn(vault.keyring, 'unlock').mockImplementation(async (tier) => {
+      unlocking.resolve()
+      await gate.promise
+      return unlock(tier)
+    })
+    try {
+      const posting = submit(opened.url, 're_ephemeral_4')
+      await unlocking.promise
+
+      // when the requests stop before the submission is decrypted
+      const stopping = requests.stop()
+      gate.resolve()
+      await stopping
+      await posting.catch(() => undefined)
+
+      // then the value was never kept
+      await expect(requests.wait(record.id, opened.id)).rejects.toMatchObject({ code: 'unavailable' })
+      await expect(requests.take(record, opened.id)).rejects.toMatchObject({ code: 'not_found' })
+    } finally {
+      spy.mockRestore()
+    }
+  })
+
+  it.each([
+    ['a secret too short for the command output to hide', undefined, { $default: { type: 'secret', value: 'abc' } }],
+    [
+      'an OAuth access token too short to hide',
+      'oauth',
+      { $default: { type: 'oauth', value: { access_token: 'ab' } } },
+    ],
+    ['an empty OAuth access token', 'oauth', { $default: { type: 'oauth', value: { access_token: '' } } }],
+    ['a TOTP seed that yields no code', 'totp', { $default: { type: 'totp', value: 'not a seed!' } }],
+    ['a field the preset does not have', 'api_key', { key: { type: 'secret', value: 're_long_enough' } }],
+    [
+      'a field of another type than the preset asks',
+      undefined,
+      { $default: { type: 'text', value: 're_long_enough' } },
+    ],
+    ['no value for the field the preset needs', 'password', { username: { type: 'text', value: 'bot' } }],
+    ['a secret with a NUL byte', undefined, { $default: { type: 'secret', value: 're_\u0000long' } }],
+    [
+      'a text value with a NUL byte',
+      'password',
+      { password: { type: 'secret', value: 're_long_enough' }, username: { type: 'text', value: 'b\u0000t' } },
+    ],
+  ])('refuses %s before accepting it', async (_case, preset, fields) => {
+    // given an ephemeral request
+    const access = new LiveAccess(layout.agentSocket, (await grant('default', { tiers: ['member'] })).token)
+    const body = { name: 'resend', reason: 'send mail', ...(preset === undefined ? {} : { preset }) }
+    const opened = await access.call('/v1/request/ephemeral', body, Opened)
+
+    // when the value is posted around the page's own checks
+    const posting = submit(opened.url, fields)
+
+    // then the request fails and there is nothing to take
+    await expect(access.call('/v1/request/wait', { id: opened.id }, z.json())).rejects.toMatchObject({
+      code: 'invalid',
+    })
+    expect((await posting).status).toBe(403)
+    await expect(access.call('/v1/request/take', { id: opened.id }, Taken)).rejects.toMatchObject({ code: 'not_found' })
   })
 })
 

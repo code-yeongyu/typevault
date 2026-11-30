@@ -61,6 +61,17 @@ submitting, so anything between the browser and the daemon (tunnels, proxies) se
 decrypts the submission to check that it is exactly the requested entry, then re-encrypts, signs and stores it. The value
 is never written to logs or shown to the model.
 
+With `--ephemeral`, the value is never stored: the daemon keeps the checked submission in memory and hands it once to
+the requesting grant, which puts it in the env of the command after `--` and redacts that command's output. The page
+tells the human it won't be saved. A value nobody takes is dropped ten minutes after it was submitted, or when the
+daemon stops. The audit trail records the request and `request.delivered`, never the value. Like `read`, `request.delivered` is written
+just before the value is returned: it doesn't confirm that the agent received it or ran the command. The value is never added to what the grant
+can read back for `redact`. A secret field needs at least 4 characters, since redaction can't hide shorter ones.
+
+```sh
+typevault request deploy-otp --ephemeral --reason "confirm the deploy" -- ./confirm.sh
+```
+
 ## SDK options
 
 `createClient` takes `grant` (default `TYPEVAULT_GRANT`), `dir` and `env`; `dir` (default `TYPEVAULT_DIR`) selects the

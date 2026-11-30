@@ -108,6 +108,16 @@ Prints a one-time URL and a match code; give both to the user, then the command 
 browser encrypts the value before submitting it, and it is stored as the named entry. Needs a live grant (the daemon
 serves the page).
 
+For a one-off secret you need only once (a one-time code, a short-lived token), don't store it:
+
+```sh
+typevault request deploy-otp --ephemeral --reason "confirm the deploy" -- ./confirm.sh
+```
+
+The value goes once into the command's env, named like `run` would name it (`DEPLOY_OTP`; `--env NAME` picks the
+default field's), and the command's output is redacted. Nothing is written to the vault, so you can't read it again,
+and later `redact` or `scrub` calls don't know the value: keep it inside that command.
+
 ## Import (owner)
 
 Run these only when the user asks; they open the owner's key, so a person types their password.

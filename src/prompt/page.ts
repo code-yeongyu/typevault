@@ -70,14 +70,22 @@ export function promptPage(view: PromptView, script: string): string {
 <h1>${escapeHtml(view.name)}</h1>
 <p class="reason">${escapeHtml(view.reason)}</p>
 <dl class="meta"><div><dt>Requested by</dt><dd>${escapeHtml(view.requester)}</dd></div>
-<div><dt>Readable by</dt><dd>${escapeHtml(view.tier)}</dd></div></dl></header>
+${
+  view.ephemeral === true
+    ? '<div><dt>Kept</dt><dd>Used once, never saved</dd></div>'
+    : `<div><dt>Readable by</dt><dd>${escapeHtml(view.tier)}</dd></div>`
+}</dl></header>
 <section class="match" aria-label="Match code"><div class="match-text"><p class="match-label">Match code</p>
 <p class="hint">Make sure your chat shows the same code.</p></div>
 <p class="code">${escapeHtml(view.code)}</p></section>
 <form id="prompt"><div id="fields"></div>
 <div class="actions"><p id="status" role="alert"></p>
 <button id="submit" type="submit">Encrypt and submit</button>
-<p class="note">${LOCK_ICON}<span>Encrypted in your browser. Only the selected tier's recipients can read this secret.</span></p></div></form>
+<p class="note">${LOCK_ICON}<span>${
+      view.ephemeral === true
+        ? `Encrypted in your browser. Handed to the requesting agent once, then discarded: it is not stored in the vault. A secret needs at least ${view.minSecretLength ?? 1} characters, so the agent's output can hide it.`
+        : "Encrypted in your browser. Only the selected tier's recipients can read this secret."
+    }</span></p></div></form>
 <section id="success" class="done" hidden role="status" tabindex="-1">${CHECK_ICON}<h2>Secret submitted</h2>
 <p>Your encrypted secret was delivered. You can close this page.</p></section>
 <noscript>JavaScript is required to encrypt your secret before it leaves this browser.</noscript>

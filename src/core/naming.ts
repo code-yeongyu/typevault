@@ -28,6 +28,12 @@ export const PRESETS = {
   note: { fields: { $default: 'secret' }, input: '$default' },
 } as const satisfies Record<string, { readonly fields: Readonly<Record<string, FieldType>>; readonly input: string }>
 export type Preset = keyof typeof PRESETS
+
+/** The fields a value is asked for and the one it can't do without; without a preset, a single secret. */
+export type PresetShape = { readonly fields: Readonly<Record<string, FieldType>>; readonly input: string }
+const NO_PRESET: PresetShape = { fields: { $default: 'secret' }, input: '$default' }
+export const presetShape = (preset: Preset | undefined): PresetShape =>
+  preset === undefined ? NO_PRESET : PRESETS[preset]
 export const isPreset = (value: string): value is Preset => Object.hasOwn(PRESETS, value)
 export function parsePreset(value: string): Preset {
   if (isPreset(value)) return value

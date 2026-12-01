@@ -140,6 +140,10 @@ async function serve(options: DaemonOptions, claim: DaemonClaim, releaseLock: ()
   // A session ends with its daemon, however that daemon ended: one killed before its cleanup left both of these.
   grants.revoke((record) => record.ceiling === SESSION_CEILING)
   rmSync(layout.sessionFile, { force: true })
+  // The session's grant expires by the wall clock, while `daemon run --ttl` ends on a timer that a suspend does not
+  // advance: a session whose grant ran out (or is gone) is over, and this daemon serves nothing more and stops.
+  let sessionGrant: string | undefined
+  const sessionOver = (): boolean => sessionGrant !== undefined && !grants.isLive(sessionGrant)
   const context: DaemonContext = {
     vault,
     grants,
@@ -163,7 +167,8 @@ async function serve(options: DaemonOptions, claim: DaemonClaim, releaseLock: ()
       // Collecting an owner change's outcome reads only this daemon's memory: it must not queue behind the vault lock that
       // change holds, and it keeps answering while a shared session whose source ended drains that change.
       if (path === '/v1/ping' || path === '/v1/admin/wait') return fetch(request)
-      if (!sourceAlive()) return errorResponse(new TypeVaultError('locked', LOCKED_MESSAGE))
+      if (sessionOver()) requestStop()
+      if (!sourceAlive() || sessionOver()) return errorResponse(new TypeVaultError('locked', LOCKED_MESSAGE))
       try {
         // Includes cached redaction values and worktree attachment: neither necessarily scans the vault. The snapshot
         // finishes an interrupted rotation and keeps a running one's half-written files out of view; it's released
@@ -215,6 +220,7 @@ async function serve(options: DaemonOptions, claim: DaemonClaim, releaseLock: ()
   }
   atomicWrite(join(layout.run, 'daemon.pid'), String(process.pid), 0o600)
   const session = options.session === undefined ? undefined : await openSession(context, options.session.ttlMs)
+  sessionGrant = session
   const adopt = (): void => {
     adoptCertWrites(vault).then(undefined, (error: unknown) =>
       console.error('typevault daemon: adopting sealed writes failed', error),
@@ -223,7 +229,7 @@ async function serve(options: DaemonOptions, claim: DaemonClaim, releaseLock: ()
   adopt()
   const adoption = setInterval(adopt, ADOPT_EVERY_MS)
   const watch = setInterval(() => {
-    if (!sourceAlive()) requestStop()
+    if (!sourceAlive() || sessionOver()) requestStop()
   }, SOURCE_CHECK_MS)
 
   return {

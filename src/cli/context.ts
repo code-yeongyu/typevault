@@ -23,8 +23,10 @@ import type { EntryName } from '../core/naming'
 import { loadState } from '../core/state'
 import { touchIdAvailable } from '../core/touch-id'
 import { readSnapshot, Vault } from '../core/vault'
+import { PACKAGE_VERSION } from '../core/version'
 import { worktreeVaults } from '../core/worktrees'
-import { callDaemon, isDaemonAlive } from '../daemon/client'
+import { callDaemon, isDaemonAlive, servingVersion } from '../daemon/client'
+import { GrantStore } from '../daemon/grants'
 import { LiveAccess } from '../daemon/live-access'
 import { ownerWindowMessage } from '../daemon/owner-window'
 import { ChallengeSchema } from '../daemon/protocol'
@@ -145,8 +147,31 @@ export async function unlockSession(
   return key
 }
 
-const hasSession = async (layout: Layout): Promise<boolean> =>
-  existsSync(layout.sessionFile) && (await isDaemonAlive(layout.agentSocket))
+/**
+ * An unlocked session here: its token file, a daemon answering, and, when that daemon is this release's, the token's
+ * grant still live as the daemon last saved it. A daemon a suspend kept past its session's expiry still answers, but its
+ * session is over: that is no session, so an unlock replaces it instead of every call failing on the dead token. A
+ * daemon of another release keeps grants this release does not judge; the version check that follows names it.
+ */
+async function hasSession(layout: Layout): Promise<boolean> {
+  if (!existsSync(layout.sessionFile)) return false
+  const running = await servingVersion(layout.agentSocket)
+  if (running === undefined) return false
+  return running !== PACKAGE_VERSION || liveSessionGrant(layout)
+}
+
+function liveSessionGrant(layout: Layout): boolean {
+  let token: string
+  try {
+    token = readFileSync(layout.sessionFile, 'utf8').trim()
+  } catch (error) {
+    // The session ended between the two reads.
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+  const [, id] = token.split('.')
+  return id !== undefined && new GrantStore(layout.grantsFile).isLive(id)
+}
 
 /** This vault in the repository's other worktrees, where a session is unlocked: one unlock serves them all. */
 export async function worktreeSessions(layout: Layout, env: Env): Promise<readonly Layout[]> {

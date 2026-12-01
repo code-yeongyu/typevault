@@ -780,6 +780,24 @@ describe('unlocked session', () => {
     await expect(new LiveAccess(layout.agentSocket, token).list()).rejects.toMatchObject({ code: 'denied' })
   })
 
+  it('ends its session once the wall clock passes its expiry, though no timer fired (a suspended machine)', async () => {
+    // given a session unlocked for an hour, whose end by `daemon run --ttl` is a timer that a suspend does not advance
+    await daemon.stop()
+    daemon = await startDaemon({ layout, env, keys: [owner], session: { ttlMs: 3_600_000 } })
+    const session = new LiveAccess(layout.agentSocket, readFileSync(layout.sessionFile, 'utf8'))
+    const asked = daemon.stopRequested.then(() => 'asked to stop')
+
+    // when the wall clock moves past the session's expiry with no timer fired, as after a long suspend
+    setSystemTime(Date.now() + 3_600_000 + 1_000)
+    try {
+      // then the next call says the vault is locked (never 'unknown grant' or 'expired'), and the daemon asks to stop
+      await expect(session.list()).rejects.toMatchObject({ code: 'locked' })
+      expect(await asked).toBe('asked to stop')
+    } finally {
+      setSystemTime()
+    }
+  })
+
   describe('owner changes', () => {
     const tierAdd = (name: string) => ({ op: 'tier.add', name })
     const tiers = async () => Object.keys((await Vault.open(layout, [], {})).state.tiers).sort()

@@ -1,14 +1,15 @@
-import { afterEach, beforeEach, expect, it } from 'bun:test'
+import { afterEach, beforeEach, expect, it, setSystemTime } from 'bun:test'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { Admin } from '../core/admin'
 import { signerOf } from '../core/entries'
-import { createIdentity } from '../core/identity'
+import { createIdentity, writeIdentity } from '../core/identity'
 import { type Founder, founderOf, initGlobalVault, initLocalVault } from '../core/init'
 import { parseEntryName } from '../core/naming'
 import { Vault } from '../core/vault'
+import { startDaemon } from '../daemon/daemon'
 import { findLayout, layoutFrom, resolveAccess } from './context'
 
 const machineFounder = async (): Promise<Founder> => founderOf((await createIdentity('owner', 'machine')).identity)
@@ -86,4 +87,25 @@ it('selects the global vault with -g even inside a project', async () => {
 it.each(['0', 'false', 'FALSE'])('does not select the global vault for TYPEVAULT_GLOBAL=%s', async (value) => {
   const { layout } = await initLocalVault(join(project, '.typevault'), await machineFounder(), env)
   expect(layoutFrom({ ...env, TYPEVAULT_GLOBAL: value }, project).vault).toBe(layout.vault)
+})
+
+it('reads a session whose grant ran out as locked, though its daemon still answers (a suspended machine)', async () => {
+  // given a person's session unlocked for an hour, its daemon still up
+  const person = await createIdentity('alice', 'human', 'pw')
+  const { layout } = await initGlobalVault(founderOf(person.identity), env)
+  writeIdentity(env, person.identity)
+  const daemon = await startDaemon({ layout, env, keys: [person.key], session: { ttlMs: 3_600_000 } })
+  const vault = { ...env, TYPEVAULT_GLOBAL: '1' }
+  try {
+    expect((await resolveAccess(vault)).kind).toBe('live')
+
+    // when the wall clock passes the session's expiry while the daemon's own end has not come
+    setSystemTime(Date.now() + 3_600_000 + 1_000)
+
+    // then the CLI has no session there: away from a terminal that is locked, never a call on the dead token
+    await expect(resolveAccess(vault)).rejects.toMatchObject({ code: 'locked' })
+  } finally {
+    setSystemTime()
+    await daemon.stop()
+  }
 })
